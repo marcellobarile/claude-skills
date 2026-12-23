@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { mkdtempSync, mkdirSync, writeFileSync, existsSync, readFileSync, rmSync, symlinkSync, readlinkSync, lstatSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { discoverSkills, copySkill, linkState, createLink, removeLinkTo, linkIntoClaude } from "../lib/skills.mjs";
+import { discoverSkills, copySkill, assertSkillDir, refuseLink, removeSkill, linkState, createLink, removeLinkTo } from "../lib/skills.mjs";
 import { renderTable, injectTable } from "../scripts/gen-readme.mjs";
 
 function tmpRoot() {
@@ -17,25 +17,36 @@ function writeSkill(root, name, frontmatter, body = "body") {
   return dir;
 }
 
+const noWarn = { warn: () => {} };
+
 test("discoverSkills returns metadata for valid skills, sorted by name", () => {
   const root = tmpRoot();
   writeSkill(root, "beta", "---\nname: beta\ndescription: B desc\n---");
   writeSkill(root, "alpha", "---\nname: alpha\ndescription: A desc\n---");
 
-  const skills = discoverSkills(root);
+  const skills = discoverSkills(root, noWarn);
   assert.equal(skills.length, 2);
   assert.deepEqual(skills.map((s) => s.name), ["alpha", "beta"]);
   assert.equal(skills[0].description, "A desc");
   rmSync(root, { recursive: true, force: true });
 });
 
-test("discoverSkills falls back to dir name when frontmatter name is missing", () => {
+test("discoverSkills uses the folder name, never the frontmatter name", () => {
   const root = tmpRoot();
-  writeSkill(root, "no-name", "---\ndescription: only desc\n---");
-  const skills = discoverSkills(root);
+  writeSkill(root, "folder-x", "---\nname: other-name\ndescription: d\n---");
+  const skills = discoverSkills(root, noWarn);
   assert.equal(skills.length, 1);
-  assert.equal(skills[0].name, "no-name");
-  assert.equal(skills[0].description, "only desc");
+  assert.equal(skills[0].name, "folder-x");
+  assert.equal(skills[0].declaredName, "other-name");
+  assert.equal(skills[0].description, "d");
+  rmSync(root, { recursive: true, force: true });
+});
+
+test("discoverSkills falls back to the folder name when frontmatter has none", () => {
+  const root = tmpRoot();
+  writeSkill(root, "plain", "---\ndescription: d\n---");
+  const skills = discoverSkills(root, noWarn);
+  assert.equal(skills[0].declaredName, "plain");
   rmSync(root, { recursive: true, force: true });
 });
 
@@ -43,15 +54,29 @@ test("discoverSkills skips malformed frontmatter without throwing", () => {
   const root = tmpRoot();
   writeSkill(root, "good", "---\nname: good\ndescription: ok\n---");
   writeSkill(root, "bad", "---\nname: [unterminated\n---");
-  const skills = discoverSkills(root);
+  const warns = [];
+  const skills = discoverSkills(root, { warn: (label, detail) => warns.push([label, detail]) });
   assert.deepEqual(skills.map((s) => s.name), ["good"]);
+  assert.equal(warns.length, 1);
+  assert.match(warns[0][0], /bad/);
+  rmSync(root, { recursive: true, force: true });
+});
+
+test("discoverSkills warns about a broken symbolic link entry and skips it", () => {
+  const root = tmpRoot();
+  writeSkill(root, "good", "---\nname: good\ndescription: ok\n---");
+  symlinkSync(join(root, "nowhere"), join(root, "broken"));
+  const warns = [];
+  const skills = discoverSkills(root, { warn: (label, detail) => warns.push([label, detail]) });
+  assert.deepEqual(skills.map((s) => s.name), ["good"]);
+  assert.deepEqual(warns, [["Skipped broken", "broken symbolic link"]]);
   rmSync(root, { recursive: true, force: true });
 });
 
 test("discoverSkills returns [] for missing or empty dir", () => {
-  assert.deepEqual(discoverSkills(join(tmpdir(), "does-not-exist-xyz")), []);
+  assert.deepEqual(discoverSkills(join(tmpdir(), "does-not-exist-xyz"), noWarn), []);
   const empty = tmpRoot();
-  assert.deepEqual(discoverSkills(empty), []);
+  assert.deepEqual(discoverSkills(empty, noWarn), []);
   rmSync(empty, { recursive: true, force: true });
 });
 
@@ -62,15 +87,80 @@ test("copySkill copies nested files recursively and overwrites", () => {
   writeFileSync(join(src, "SKILL.md"), "main");
   writeFileSync(join(src, "references", "extra.md"), "extra");
 
-  const dest = join(root, "dest", "my-skill");
-  copySkill(src, dest);
+  const dest = join(root, "my-skill");
+  copySkill(src, dest, root);
   assert.equal(readFileSync(join(dest, "SKILL.md"), "utf8"), "main");
   assert.equal(readFileSync(join(dest, "references", "extra.md"), "utf8"), "extra");
 
   writeFileSync(join(src, "SKILL.md"), "updated");
-  copySkill(src, dest);
+  copySkill(src, dest, root);
   assert.equal(readFileSync(join(dest, "SKILL.md"), "utf8"), "updated");
   assert.ok(existsSync(join(dest, "references", "extra.md")));
+  rmSync(root, { recursive: true, force: true });
+});
+
+test("copySkill removes files the previous install left behind", () => {
+  const root = tmpRoot();
+  const src = join(root, "src");
+  mkdirSync(src);
+  writeFileSync(join(src, "SKILL.md"), "new");
+  const dest = join(root, "my-skill");
+  mkdirSync(dest);
+  writeFileSync(join(dest, "leftover.txt"), "old");
+
+  copySkill(src, dest, root);
+  assert.ok(!existsSync(join(dest, "leftover.txt")));
+  assert.equal(readFileSync(join(dest, "SKILL.md"), "utf8"), "new");
+  rmSync(root, { recursive: true, force: true });
+});
+
+test("copySkill refuses a symlinked destination and leaves the target untouched", () => {
+  const root = tmpRoot();
+  const src = join(root, "src");
+  mkdirSync(src);
+  writeFileSync(join(src, "SKILL.md"), "x");
+  const target = join(root, "target");
+  mkdirSync(target);
+  writeFileSync(join(target, "keep.txt"), "keep");
+  const dest = join(root, "my-skill");
+  symlinkSync(target, dest);
+
+  assert.throws(() => copySkill(src, dest, root), /symbolic link/);
+  assert.equal(readFileSync(join(target, "keep.txt"), "utf8"), "keep");
+  rmSync(root, { recursive: true, force: true });
+});
+
+test("assertSkillDir accepts a direct child and rejects anything else", () => {
+  const root = tmpRoot();
+  assertSkillDir(join(root, "my-skill"), root);
+  assert.throws(() => assertSkillDir(join(root, "a", "b"), root), /not a folder directly inside/);
+  assert.throws(() => assertSkillDir(join(root, ".."), root), /not a folder directly inside/);
+  rmSync(root, { recursive: true, force: true });
+});
+
+test("refuseLink throws naming the link, and passes for folders and absent paths", () => {
+  const root = tmpRoot();
+  const target = join(root, "target");
+  mkdirSync(target);
+  const link = join(root, "my-skill");
+  symlinkSync(target, link);
+  assert.throws(() => refuseLink(link), /my-skill is a symbolic link to/);
+
+  const dir = join(root, "plain");
+  mkdirSync(dir);
+  refuseLink(dir);
+  refuseLink(join(root, "absent"));
+  rmSync(root, { recursive: true, force: true });
+});
+
+test("removeSkill deletes the folder and refuses paths outside root", () => {
+  const root = tmpRoot();
+  const dir = join(root, "my-skill");
+  mkdirSync(dir);
+  writeFileSync(join(dir, "f"), "x");
+  removeSkill(dir, root);
+  assert.ok(!existsSync(dir));
+  assert.throws(() => removeSkill(join(root, "a", "b"), root), /not a folder directly inside/);
   rmSync(root, { recursive: true, force: true });
 });
 
@@ -143,141 +233,13 @@ test("removeLinkTo removes only a link whose target matches", () => {
   rmSync(root, { recursive: true, force: true });
 });
 
-function logStub() {
-  const entries = { warn: [], success: [], error: [], info: [] };
-  return {
-    entries,
-    warn: (m) => entries.warn.push(m),
-    success: (m) => entries.success.push(m),
-    error: (m) => entries.error.push(m),
-    info: (m) => entries.info.push(m),
-  };
-}
-
-test("linkIntoClaude creates links after confirmation", async () => {
-  const root = tmpRoot();
-  const targetDir = join(root, "agents", "skills");
-  const claudeDir = join(root, "claude");
-  mkdirSync(join(targetDir, "alpha"), { recursive: true });
-  mkdirSync(join(targetDir, "beta"), { recursive: true });
-  const asked = [];
-  const log = logStub();
-
-  await linkIntoClaude(["alpha", "beta"], {
-    targetDir,
-    claudeDir,
-    ask: async (m) => { asked.push(m); return true; },
-    log,
-  });
-
-  assert.equal(asked.length, 1);
-  assert.match(asked[0], /alpha, beta/);
-  for (const name of ["alpha", "beta"]) {
-    const link = join(claudeDir, "skills", name);
-    assert.ok(lstatSync(link).isSymbolicLink());
-    assert.equal(readlinkSync(link), join(targetDir, name));
-  }
-  rmSync(root, { recursive: true, force: true });
-});
-
-test("linkIntoClaude creates nothing when confirmation is refused", async () => {
-  const root = tmpRoot();
-  const targetDir = join(root, "agents", "skills");
-  const claudeDir = join(root, "claude");
-  mkdirSync(join(targetDir, "alpha"), { recursive: true });
-  const log = logStub();
-
-  await linkIntoClaude(["alpha"], {
-    targetDir,
-    claudeDir,
-    ask: async () => false,
-    log,
-  });
-
-  assert.ok(!existsSync(join(claudeDir, "skills", "alpha")));
-  assert.equal(log.entries.warn.length, 1);
-  rmSync(root, { recursive: true, force: true });
-});
-
-test("linkIntoClaude replaces a real folder at the link path after confirmation", async () => {
-  const root = tmpRoot();
-  const targetDir = join(root, "agents", "skills");
-  const claudeDir = join(root, "claude");
-  mkdirSync(join(targetDir, "alpha"), { recursive: true });
-  const link = join(claudeDir, "skills", "alpha");
-  mkdirSync(link, { recursive: true });
-  writeFileSync(join(link, "stale.md"), "old layout");
-  const asked = [];
-  const log = logStub();
-
-  await linkIntoClaude(["alpha"], {
-    targetDir,
-    claudeDir,
-    ask: async (m) => { asked.push(m); return true; },
-    log,
-  });
-
-  assert.equal(asked.length, 1);
-  assert.match(asked[0], /cartella sul percorso/);
-  assert.ok(lstatSync(link).isSymbolicLink());
-  assert.equal(readlinkSync(link), join(targetDir, "alpha"));
-  rmSync(root, { recursive: true, force: true });
-});
-
-test("linkIntoClaude leaves a correct link and a foreign link untouched", async () => {
-  const root = tmpRoot();
-  const targetDir = join(root, "agents", "skills");
-  const claudeDir = join(root, "claude");
-  mkdirSync(join(targetDir, "alpha"), { recursive: true });
-  mkdirSync(join(targetDir, "beta"), { recursive: true });
-  mkdirSync(join(claudeDir, "skills"), { recursive: true });
-  symlinkSync(join(targetDir, "alpha"), join(claudeDir, "skills", "alpha")); // already correct
-  symlinkSync(join(root, "elsewhere"), join(claudeDir, "skills", "beta")); // foreign
-  let asked = 0;
-  const log = logStub();
-
-  await linkIntoClaude(["alpha", "beta"], {
-    targetDir,
-    claudeDir,
-    ask: async () => { asked++; return true; },
-    log,
-  });
-
-  assert.equal(asked, 0); // nothing replaceable: no confirmation asked
-  assert.equal(readlinkSync(join(claudeDir, "skills", "alpha")), join(targetDir, "alpha"));
-  assert.equal(readlinkSync(join(claudeDir, "skills", "beta")), join(root, "elsewhere"));
-  assert.equal(log.entries.warn.length, 1); // the foreign link is reported
-  assert.match(log.entries.warn[0], /beta/);
-  rmSync(root, { recursive: true, force: true });
-});
-
-test("linkIntoClaude does nothing when every link is already correct", async () => {
-  const root = tmpRoot();
-  const targetDir = join(root, "agents", "skills");
-  const claudeDir = join(root, "claude");
-  mkdirSync(join(targetDir, "alpha"), { recursive: true });
-  mkdirSync(join(claudeDir, "skills"), { recursive: true });
-  symlinkSync(join(targetDir, "alpha"), join(claudeDir, "skills", "alpha"));
-  let asked = 0;
-
-  await linkIntoClaude(["alpha"], {
-    targetDir,
-    claudeDir,
-    ask: async () => { asked++; return true; },
-    log: logStub(),
-  });
-
-  assert.equal(asked, 0);
-  rmSync(root, { recursive: true, force: true });
-});
-
 test("renderTable renders rows and escapes pipes", () => {
   const table = renderTable([{ name: "x", description: "a | b" }]);
   assert.match(table, /\| `x` \| a \\\| b \|/);
 });
 
 test("renderTable shows placeholder for empty catalog", () => {
-  assert.match(renderTable([]), /Nessuna skill ancora/);
+  assert.match(renderTable([]), /No skills yet/);
 });
 
 test("injectTable replaces only between markers, keeping surrounding text", () => {

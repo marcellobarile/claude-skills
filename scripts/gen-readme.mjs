@@ -14,7 +14,7 @@ const END = "<!-- SKILLS:END -->";
 export function renderTable(skills) {
   const header = "| Skill | Description |\n| --- | --- |";
   if (skills.length === 0) {
-    return `${header}\n| _Nessuna skill ancora._ | |`;
+    return `${header}\n| _No skills yet._ | |`;
   }
   const rows = skills.map(
     (s) => `| \`${s.name}\` | ${s.description.replace(/\|/g, "\\|")} |`,

@@ -22,35 +22,76 @@ npm install
 npm start
 ```
 
-The wizard lists the available skills, lets you multi-select, and installs each chosen skill
-into `~/.agents/skills/<name>/`. If a skill is already installed, it asks before overwriting.
+The installer prints a numbered list of the available skills; type the numbers you want
+(`1 3`, `1,3`) or `all`, then Enter. Each chosen skill is copied into
+`~/.agents/skills/<folder>/`, named after its folder in `skills/`. If a skill is already
+installed, it asks before replacing it (`[y/N]`); the old folder is removed first, so no stale
+file survives. A skill folder that is a symbolic link is refused, never written through.
 
-When `~/.claude` exists, the installer then asks whether to symlink each installed skill into
-`~/.claude/skills/<name>/` — Claude Code does not scan `~/.agents/`, so without the link it never
-sees the skill. A real folder sitting at a link path is the layout this tool replaces: it is
-removed and replaced by the link, within the same confirmation. A link pointing somewhere else
-is reported and left untouched, never replaced. When `~/.claude` is absent, the step is skipped
+When `~/.claude` exists, the installer then asks (`[y/N]`) whether to symlink each skill into
+`~/.claude/skills/<folder>/` — Claude Code does not scan `~/.agents/`, so without the link it
+never sees the skill. A real folder sitting at a link path is the layout this tool replaces: it
+is removed and replaced by the link, after one confirmation. A link pointing somewhere else is
+reported and left untouched, never replaced. When `~/.claude` is absent, the step is skipped
 with a note.
 
-Some skills ship extra wiring (slash commands, hooks) via a `setup.mjs`. After copying such a
-skill, the installer asks whether to run its setup, which copies commands into
-`~/.claude/commands/` and registers any hooks in `~/.claude/settings.json` (backed up first,
-idempotently).
+Some skills ship extra wiring via a `setup.mjs` — in this catalog, `copilot-adversarial-review`
+copies its slash commands into `~/.claude/commands/`. After copying such a skill, the installer
+says what that setup adds and asks whether to run it (`[y/N]`). A command file of yours that
+differs from the skill's is replaced only with `--yes` or a yes at a second prompt, and is
+backed up first; otherwise it is kept and reported. Setup always runs from the catalog's copy,
+never from what was already in `~/.agents/skills/`.
+
+Name the skills, or pass `--all`, to skip the list. Without a terminal on stdin (CI, a pipe)
+nothing is ever asked: the installer stops before writing anything and names the missing flag.
+`--yes` confirms replacing installed skills, creating the Claude symlinks and replacing differing
+command files; without it on a non-interactive stdin the symlinks are skipped with a warning.
+`--setup` or `--no-setup` decides the wiring.
+
+```bash
+npx github:marcellobarile/claude-skills copilot-adversarial-review --setup
+npx github:marcellobarile/claude-skills --all --yes --no-setup
+```
 
 ## Uninstall
 
-Run the uninstaller wizard:
+Run the uninstaller:
 
 ```bash
 npm run uninstall
 ```
 
-It lists the skills currently installed in `~/.agents/skills/`, lets you multi-select, runs each
-skill's `teardown.mjs` (removing the slash commands it installed and de-registering its hooks from
-`~/.claude/settings.json`, with a backup), deletes the skill directory and removes the
-`~/.claude/skills/` link it created. Recorded user data —
-e.g. `personal-trainer` training logs under `~/.claude/personal-trainer/` — is **never** deleted;
-remove it by hand if you want it gone.
+It lists the skills currently installed in `~/.agents/skills/`, lets you pick by number, asks
+once to confirm (`[y/N]`), then runs each catalog skill's `teardown.mjs` (removing the slash
+commands it installed; the code runs from the catalog's copy), deletes the skill directory and
+removes the `~/.claude/skills/` link it created. A skill whose teardown fails is kept, so a
+rerun can retry it. Recorded user data — e.g. `personal-trainer` training logs under
+`~/.claude/personal-trainer/` — is **never** deleted; remove it by hand if you want it gone.
+
+It takes the same arguments: `npm run uninstall -- copilot-adversarial-review --yes`, or
+`--all --yes`. A skill counts as this catalog's when its folder name is a catalog name,
+whatever its `SKILL.md` says. `--all` (and `all` in the list) takes only those; other folders
+are marked `(not in the catalog)`, are removed only when picked by name or number, and get no
+teardown. If two folders claim one name, the uninstaller refuses and lists both.
+
+## Flags
+
+Both commands accept, except where noted:
+
+| Flag | Effect |
+| --- | --- |
+| `--all` | Every catalog skill, no selection list; not with skill names |
+| `-y`, `--yes` | Confirm replacing skill folders, creating the Claude symlinks and differing command files (install) or removing folders and links (uninstall) |
+| `--setup`, `--no-setup` | Install only: run or skip setup (the slash commands a skill adds) without asking |
+| `--ascii` | ASCII glyphs only (also `SONDALAB_ASCII=1`, `TERM=dumb` or a non-UTF-8 locale) |
+| `--color`, `--no-color` | Force colour on or off; otherwise `NO_COLOR`, then `FORCE_COLOR`, then terminal detection |
+| `--debug` | Print the stack trace after an error |
+| `-v`, `--version` | Print the version |
+| `-h`, `--help` | Print the help |
+
+Output follows the Sondalab terminal spec through
+[`@sondalab/ui-kit/term.js`](https://www.npmjs.com/package/@sondalab/ui-kit). Requires Node 18
+or later.
 
 ## Available skills
 

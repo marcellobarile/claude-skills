@@ -1,88 +1,111 @@
 #!/usr/bin/env node
 import { homedir } from "node:os";
-import { join, basename } from "node:path";
-import { rmSync } from "node:fs";
-import {
-  intro,
-  outro,
-  multiselect,
-  confirm,
-  isCancel,
-  cancel,
-  log,
-} from "@clack/prompts";
-import { AGENTS_SKILLS_DIR, discoverSkills, removeLinkTo } from "../lib/skills.mjs";
+import { join } from "node:path";
+import { GLYPHS, TermError, needsPrompt, paint } from "@sondalab/ui-kit/term.js";
+import { AGENTS_SKILLS_DIR, CLAUDE_SKILLS_DIR, SKILLS_DIR, discoverSkills, removeLinkTo, removeSkill } from "../lib/skills.mjs";
 import { loadTeardown } from "../lib/setup.mjs";
+import { runCli, pickSkills, shellLine, tildify } from "../lib/cli.mjs";
+import { chooseMany, confirm } from "../lib/prompt.mjs";
 
-const TARGET_DIR = AGENTS_SKILLS_DIR;
+const COMMAND = "claude-skills-uninstall";
+const DESCRIPTION = "Remove installed skills, their Claude symlinks, and the commands they added.";
 const CLAUDE_DIR = join(homedir(), ".claude");
+const TARGET_DIR = AGENTS_SKILLS_DIR;
 
-function bail() {
-  cancel("Disinstallazione annullata.");
-  process.exit(0);
+/**
+ * Throw when another installed folder claims a picked skill's name in its
+ * frontmatter, listing every claimant, so a fork is never taken for the original.
+ */
+function refuseAmbiguous(picked, installed) {
+  for (const skill of picked) {
+    const claimants = installed.filter((s) => s.name === skill.name || s.declaredName === skill.name);
+    if (claimants.length > 1) {
+      throw new TermError(
+        `Could not pick ${skill.name}`,
+        `more than one folder claims the name ${skill.name}: ${claimants.map((s) => tildify(s.dir)).join(", ")}`,
+        `grep -H '^name:' ${tildify(TARGET_DIR)}/*/SKILL.md`,
+      );
+    }
+  }
 }
 
-async function main() {
-  intro("claude-skills uninstaller");
+/**
+ * Remove the picked skills after one [y/N], or --yes off a TTY. A skill is
+ * from the catalog when its folder name is a catalog name: only those get
+ * their teardown (loaded from the catalog copy) and only those are in --all
+ * or `all`. Other folders are removed as plain folders, only when picked by
+ * name or number. A skill whose teardown fails is kept, so a rerun can retry.
+ * The Claude symlink this tool created for a skill goes with it; a link that
+ * points elsewhere is left alone.
+ */
+async function uninstall(flags, ui, argv) {
+  if (flags.version) return ui.lockup();
+  if (flags.help) return ui.help(`${COMMAND} [skill...] [flags]`, DESCRIPTION);
 
-  const skills = discoverSkills(TARGET_DIR);
-  if (skills.length === 0) {
-    outro(`Nessuna skill installata in ${TARGET_DIR}.`);
-    return;
+  const interactive = !flags.all && !flags.names.length;
+  ui.header(DESCRIPTION, { compact: !interactive });
+
+  const installed = discoverSkills(TARGET_DIR, { warn: ui.warn });
+  if (!installed.length) {
+    const sep = paint(ui.ascii ? GLYPHS.separator.ascii : GLYPHS.separator.unicode, GLYPHS.separator.role, ui.mode);
+    process.stdout.write(`No skills in ${tildify(TARGET_DIR)} ${sep} install one with ${COMMAND.replace("-uninstall", "")}\n`);
+    return 0;
   }
 
-  const selected = await multiselect({
-    message: "Quali skill disinstallare?",
-    options: skills.map((s) => ({
-      value: s.name,
-      label: s.name,
-      hint: s.description,
-    })),
-    required: false,
+  const catalog = new Map(discoverSkills(SKILLS_DIR, { warn: () => {} }).map((s) => [s.name, s]));
+  const fromCatalog = (s) => catalog.has(s.name);
+  if (flags.all && !installed.some(fromCatalog)) {
+    ui.step("skipped", "Removed nothing", `no ${COMMAND.replace("-uninstall", "")} skills in ${tildify(TARGET_DIR)}`);
+    return 0;
+  }
+  const picked = await pickSkills(installed, flags, {
+    command: COMMAND, question: "Uninstall which skills? (all: this catalog's only)", argv, ui, choose: chooseMany,
+    allOf: (list) => list.filter(fromCatalog),
+    labelOf: (s) => [s.name, fromCatalog(s) ? s.description : `(not in the catalog) ${s.description}`],
   });
-  if (isCancel(selected)) bail();
-  if (!selected.length) {
-    outro("Nessuna skill selezionata.");
-    return;
+  refuseAmbiguous(picked, installed);
+
+  const names = picked.map((s) => s.name).join(", ");
+  const ask = needsPrompt("--yes", {
+    given: flags.yes, what: `Could not confirm removing ${names}`, command: shellLine([COMMAND, ...argv]),
+  });
+  if (ask && !(await confirm(`Remove ${names}, their Claude symlinks, and the commands they added?`, { mode: ui.errMode }))) {
+    ui.step("skipped", "Removed nothing", "declined");
+    return 0;
   }
 
-  let removed = 0;
-  for (const name of selected) {
-    const skill = skills.find((s) => s.name === name);
-    const dest = skill.dir;
-
-    const teardown = await loadTeardown(dest);
-    if (teardown) {
-      const runIt = await confirm({
-        message: `Run teardown for "${skill.name}"? (removes commands/hooks)`,
-        initialValue: true,
-      });
-      if (isCancel(runIt)) bail();
-      if (runIt) {
+  const counts = { ok: 0, fixed: 0, warn: 0, failed: 0 };
+  try {
+    for (const skill of picked) {
+      const teardown = fromCatalog(skill) ? await loadTeardown(catalog.get(skill.name).dir) : null;
+      if (teardown) {
+        const before = ui.warnings();
         try {
-          await teardown({ skillDir: dest, claudeDir: CLAUDE_DIR, log });
-          log.success(`Unwired: ${skill.name}`);
+          await teardown({ skillDir: skill.dir, claudeDir: CLAUDE_DIR, log: ui.log });
+          const warned = ui.warnings() - before;
+          counts.warn += warned;
+          ui.step(warned ? "warn" : "done", `Unwired ${skill.name}`, warned ? `${warned} warning${warned > 1 ? "s" : ""}` : "teardown ran");
         } catch (err) {
-          log.error(`Teardown failed for ${skill.name}: ${err.message}`);
+          ui.report(err, { what: `Could not unwire ${skill.name}`, rerun: [skill.name, "--yes"] });
+          counts.failed++;
+          continue;
         }
       }
+      removeSkill(skill.dir, TARGET_DIR);
+      ui.step("done", `Removed ${skill.name}`, tildify(skill.dir));
+      const link = join(CLAUDE_SKILLS_DIR, skill.name);
+      if (removeLinkTo(link, skill.dir)) ui.step("done", `Unlinked ${skill.name}`, tildify(link));
+      counts.ok++;
     }
-
-    rmSync(dest, { recursive: true, force: true });
-    log.success(`Rimossa: ${skill.name}`);
-    // Remove the symlink this tool created; a link pointing elsewhere is not
-    // ours to remove, and a missing one needs nothing done.
-    const link = join(CLAUDE_DIR, "skills", basename(skill.dir));
-    if (removeLinkTo(link, dest)) {
-      log.success(`Unlinkata: ${skill.name}`);
-    }
-    removed++;
+  } catch (err) {
+    ui.summary(counts);
+    throw err;
   }
 
-  outro(`Fatto — ${removed} disinstallate. Target: ${TARGET_DIR}`);
+  ui.summary(counts);
+  return counts.failed ? 1 : 0;
 }
 
-main().catch((err) => {
-  log.error(err.stack || String(err));
-  process.exit(1);
+runCli(process.argv.slice(2), { command: COMMAND, what: "Could not uninstall skills" }, uninstall).then((code) => {
+  process.exitCode = code;
 });
