@@ -11,11 +11,14 @@ import {
   cancel,
   log,
 } from "@clack/prompts";
-import { discoverSkills, copySkill } from "../lib/skills.mjs";
+import { AGENTS_SKILLS_DIR, CLAUDE_SKILLS_DIR, discoverSkills, copySkill, linkIntoClaude } from "../lib/skills.mjs";
 import { loadSetup } from "../lib/setup.mjs";
 
-const TARGET_DIR = join(homedir(), ".claude", "skills");
+const TARGET_DIR = AGENTS_SKILLS_DIR;
 const CLAUDE_DIR = join(homedir(), ".claude");
+// Claude is detected before anything is written: running a skill's setup
+// would create ~/.claude itself and fake the detection.
+const CLAUDE_HERE = existsSync(CLAUDE_DIR);
 
 function bail() {
   cancel("Installazione annullata.");
@@ -50,6 +53,7 @@ async function main() {
 
   let installed = 0;
   let skipped = 0;
+  const installedFolders = [];
   for (const name of selected) {
     const skill = skills.find((s) => s.name === name);
     const dest = join(TARGET_DIR, basename(skill.name));
@@ -70,6 +74,7 @@ async function main() {
     copySkill(skill.dir, dest);
     log.success(`Installata: ${skill.name}`);
     installed++;
+    installedFolders.push(basename(skill.name));
 
     const setup = await loadSetup(dest);
     if (setup) {
@@ -87,6 +92,21 @@ async function main() {
         }
       }
     }
+  }
+
+  if (installed && CLAUDE_HERE) {
+    await linkIntoClaude(installedFolders, {
+      targetDir: TARGET_DIR,
+      claudeDir: CLAUDE_DIR,
+      ask: async (message) => {
+        const answer = await confirm({ message, initialValue: true });
+        if (isCancel(answer)) bail();
+        return answer;
+      },
+      log,
+    });
+  } else if (installed) {
+    log.warn(`~/.claude non trovato: nessun symlink creato in ${CLAUDE_SKILLS_DIR}.`);
   }
 
   outro(`Fatto — ${installed} installate, ${skipped} saltate. Target: ${TARGET_DIR}`);

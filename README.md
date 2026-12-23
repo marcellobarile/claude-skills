@@ -1,8 +1,9 @@
 # claude-skills
 
 A collection of skills that I ideated for [Claude Code](https://docs.claude.com/en/docs/claude-code), with an
-interactive installer that lets you pick **only the skills you want** and copies them into
-your personal skills directory (`~/.claude/skills/`).
+interactive installer that lets you pick **only the skills you want** and copies them into the
+shared skills directory (`~/.agents/skills/`), then symlinks each one into `~/.claude/skills/`
+so Claude Code sees it.
 
 ## Install
 
@@ -22,7 +23,14 @@ npm start
 ```
 
 The wizard lists the available skills, lets you multi-select, and installs each chosen skill
-into `~/.claude/skills/<name>/`. If a skill is already installed, it asks before overwriting.
+into `~/.agents/skills/<name>/`. If a skill is already installed, it asks before overwriting.
+
+When `~/.claude` exists, the installer then asks whether to symlink each installed skill into
+`~/.claude/skills/<name>/` — Claude Code does not scan `~/.agents/`, so without the link it never
+sees the skill. A real folder sitting at a link path is the layout this tool replaces: it is
+removed and replaced by the link, within the same confirmation. A link pointing somewhere else
+is reported and left untouched, never replaced. When `~/.claude` is absent, the step is skipped
+with a note.
 
 Some skills ship extra wiring (slash commands, hooks) via a `setup.mjs`. After copying such a
 skill, the installer asks whether to run its setup, which copies commands into
@@ -37,9 +45,10 @@ Run the uninstaller wizard:
 npm run uninstall
 ```
 
-It lists the skills currently installed in `~/.claude/skills/`, lets you multi-select, runs each
+It lists the skills currently installed in `~/.agents/skills/`, lets you multi-select, runs each
 skill's `teardown.mjs` (removing the slash commands it installed and de-registering its hooks from
-`~/.claude/settings.json`, with a backup), then deletes the skill directory. Recorded user data —
+`~/.claude/settings.json`, with a backup), deletes the skill directory and removes the
+`~/.claude/skills/` link it created. Recorded user data —
 e.g. `personal-trainer` training logs under `~/.claude/personal-trainer/` — is **never** deleted;
 remove it by hand if you want it gone.
 
@@ -62,11 +71,12 @@ The agent-tooling skills that used to live here (`debug-decisions`, `memory-org`
 
 ## Manual install
 
-Each skill lives in `skills/<name>/`. To install one by hand, copy its directory into
-`~/.claude/skills/`:
+Each skill lives in `skills/<name>/`. To install one by hand, copy its directory into the
+shared skills directory and symlink it into `~/.claude/skills/` so Claude Code sees it:
 
 ```bash
-cp -R skills/<name> ~/.claude/skills/
+cp -R skills/<name> ~/.agents/skills/
+ln -s ~/.agents/skills/<name> ~/.claude/skills/<name>
 ```
 
 ## Contributing a skill
